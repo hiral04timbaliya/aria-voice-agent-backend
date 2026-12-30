@@ -27,34 +27,62 @@ function cleanForTTS(text) {
 }
 
 const VOICE_MAP = {
-  anushka:  { gender: 'female', edgeHi: 'hi-IN-SwaraNeural',  edgeEn: 'en-IN-NeerjaNeural' },
-  manisha:  { gender: 'female', edgeHi: 'hi-IN-SwaraNeural',  edgeEn: 'en-IN-NeerjaNeural' },
-  vidya:    { gender: 'female', edgeHi: 'hi-IN-SwaraNeural',  edgeEn: 'en-IN-NeerjaNeural' },
-  abhijit:  { gender: 'male',   edgeHi: 'hi-IN-MadhurNeural', edgeEn: 'en-IN-PrabhatNeural' },
-  karun:    { gender: 'male',   edgeHi: 'hi-IN-MadhurNeural', edgeEn: 'en-IN-PrabhatNeural' },
-  hitesh:   { gender: 'male',   edgeHi: 'hi-IN-MadhurNeural', edgeEn: 'en-IN-PrabhatNeural' }
+  anushka:  { gender: 'female', edgeHi: 'hi-IN-SwaraNeural',  edgeEn: 'en-IN-NeerjaNeural', sarvam: 'anushka' },
+  manisha:  { gender: 'female', edgeHi: 'hi-IN-SwaraNeural',  edgeEn: 'en-IN-NeerjaNeural', sarvam: 'manisha' },
+  vidya:    { gender: 'female', edgeHi: 'hi-IN-SwaraNeural',  edgeEn: 'en-IN-NeerjaNeural', sarvam: 'vidya' },
+  abhijit:  { gender: 'male',   edgeHi: 'hi-IN-MadhurNeural', edgeEn: 'en-IN-PrabhatNeural', sarvam: 'abhijit' },
+  karun:    { gender: 'male',   edgeHi: 'hi-IN-MadhurNeural', edgeEn: 'en-IN-PrabhatNeural', sarvam: 'karun' },
+  hitesh:   { gender: 'male',   edgeHi: 'hi-IN-MadhurNeural', edgeEn: 'en-IN-PrabhatNeural', sarvam: 'hitesh' }
 };
 function getVoiceInfo(voice) { return VOICE_MAP[voice] || VOICE_MAP.anushka; }
 
 async function edgeTTSSpeak(text, edgeVoice, rate = '+0%') {
-  try {
-    const outFile = path.join(TMP_DIR, `tts_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`);
-    const tts = new EdgeTTS({
-      voice: edgeVoice,
-      lang: edgeVoice.startsWith('hi') ? 'hi-IN' : 'en-IN',
-      outputFormat: 'audio-24khz-48kbitrate-mono-mp3',
-      rate: rate,
-      saveSubtitles: false
-    });
-    await tts.ttsPromise(text, outFile);
-    const buf = fs.readFileSync(outFile);
-    const base64 = buf.toString('base64');
-    fs.unlinkSync(outFile);
-    return base64;
-  } catch (e) {
-    console.error('edgeTTSSpeak error:', e.message);
-    throw e;
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const outFile = path.join(TMP_DIR, `tts_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`);
+      const tts = new EdgeTTS({
+        voice: edgeVoice,
+        lang: edgeVoice.startsWith('hi') ? 'hi-IN' : 'en-IN',
+        outputFormat: 'audio-24khz-48kbitrate-mono-mp3',
+        rate: rate,
+        saveSubtitles: false
+      });
+      await tts.ttsPromise(text, outFile);
+      const buf = fs.readFileSync(outFile);
+      const base64 = buf.toString('base64');
+      fs.unlinkSync(outFile);
+      return base64;
+    } catch (e) {
+      lastErr = e;
+      console.log(`⚠️ edge-tts attempt ${attempt+1} failed:`, e.message);
+      await new Promise(r => setTimeout(r, 300));
+    }
   }
+  throw lastErr;
+}
+
+// Sarvam fallback TTS (clear Hindi female/male)
+async function sarvamTTSSpeak(text, speaker) {
+  const r = await fetch('https://api.sarvam.ai/text-to-speech', {
+    method: 'POST',
+    headers: {
+      'api-subscription-key': process.env.SARVAM_API_KEY,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      inputs: [text],
+      target_language_code: 'hi-IN',
+      speaker: speaker,
+      pitch: 0, pace: 1.0, loudness: 1.4,
+      speech_sample_rate: 22050,
+      enable_preprocessing: true,
+      model: 'bulbul:v2'
+    })
+  });
+  const data = await r.json();
+  if (data.audios && data.audios[0]) return data.audios[0];
+  throw new Error('Sarvam TTS failed');
 }
 
 app.post('/api/stt', upload.single('audio'), async (req, res) => {
@@ -63,7 +91,6 @@ app.post('/api/stt', upload.single('audio'), async (req, res) => {
     const mode = req.body.language || 'hinglish';
     let langParam = 'hi';
     if (mode === 'en') langParam = 'en';
-
     const transcription = await groq.audio.transcriptions.create({
       file: new File([req.file.buffer], 'audio.webm', { type: req.file.mimetype }),
       model: 'whisper-large-v3',
@@ -108,6 +135,7 @@ app.post('/api/tts', async (req, res) => {
 
   console.log('🎵 TTS:', { voice, gender: info.gender, edgeVoice });
 
+  // 1st try edge-tts
   try {
     const base64 = await edgeTTSSpeak(cleanText, edgeVoice, '+0%');
     console.log('✅ edge-tts:', edgeVoice);
@@ -118,6 +146,20 @@ app.post('/api/tts', async (req, res) => {
   } catch (e) {
     console.error('edge-tts failed:', e.message);
   }
+
+  // 2nd try Sarvam (backup — clear Hindi)
+  try {
+    const base64 = await sarvamTTSSpeak(cleanText, info.sarvam);
+    console.log('✅ Sarvam fallback:', info.sarvam);
+    return res.json({
+      audio_base64: base64, provider: 'sarvam',
+      speaker: info.sarvam, voice_gender: info.gender, mime: 'audio/wav'
+    });
+  } catch (e) {
+    console.error('Sarvam failed:', e.message);
+  }
+
+  // 3rd try Browser fallback
   res.json({ audio_base64: null, provider: 'browser', voice_gender: info.gender });
 });
 
